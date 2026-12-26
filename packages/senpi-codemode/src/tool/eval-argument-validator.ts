@@ -35,8 +35,8 @@ export function registerEvalArgumentValidator(
 	const validate: EvalArgumentValidator = (value) => {
 		const callerArguments = structuredClone(value);
 		const droppedCellId = dropEmptyRunCellId(value);
-		const recovered = recoverRunLanguage(value, languages);
-		const inferred = assumeInferableLanguage(value, languages, startedLanguages());
+		const repair = repairRunLanguage(value, languages);
+		const inferred = assumeInferableLanguage(value, languages, startedLanguages(), repair === "unknown-name");
 		const missing = missingRunFieldErrors(value, languages);
 		if (missing.length > 0) {
 			validate.errors = missing;
@@ -48,7 +48,7 @@ export function registerEvalArgumentValidator(
 			coerced = genericValidate(value);
 		} catch (error) {
 			// A repair stands only for a call that validates; otherwise report what the caller sent.
-			if (droppedCellId || recovered || inferred) genericValidate(callerArguments);
+			if (droppedCellId || repair !== undefined || inferred) genericValidate(callerArguments);
 			throw error;
 		}
 		// A registered validator's input is what the caller returns, so the generic coercion lands in place.
@@ -66,33 +66,42 @@ export function registerEvalArgumentValidator(
 }
 
 /**
- * A run language wrapped in quote or whitespace junk (`js"`, ` 'py' `) is that language when it is enabled. Any other
- * string that is not a language counts as omitted, so inference or the missing-language teaching error applies instead
- * of the generic anyOf dump (senpi#6618). An exact language, enabled or not, is left to the schema. True when changed.
+ * A run language wrapped in quote or whitespace junk (`js"`, ` 'py' `) is that language when it is enabled ("recovered").
+ * Any other string that is not a language is removed, so the missing-language teaching error replaces the generic anyOf
+ * dump (senpi#6618): "empty" when nothing but junk was sent, "unknown-name" when it names something else. An exact
+ * language, enabled or not, is left to the schema (undefined).
  */
-function recoverRunLanguage(value: unknown, languages: readonly EvalLanguage[]): boolean {
-	if (!isRunCall(value)) return false;
+function repairRunLanguage(
+	value: unknown,
+	languages: readonly EvalLanguage[],
+): "recovered" | "empty" | "unknown-name" | undefined {
+	if (!isRunCall(value)) return undefined;
 	const language = value.language;
-	if (typeof language !== "string" || evalLanguageOrder.some((known) => known === language)) return false;
+	if (typeof language !== "string" || evalLanguageOrder.some((known) => known === language)) return undefined;
 	const token = JUNK_WRAPPED_LANGUAGE.exec(language)?.[1];
 	const enabled = languages.find((candidate) => candidate === token);
-	if (enabled === undefined) delete value.language;
-	else value.language = enabled;
-	return true;
+	if (enabled !== undefined) {
+		value.language = enabled;
+		return "recovered";
+	}
+	delete value.language;
+	return token === "" ? "empty" : "unknown-name";
 }
 
 /**
  * Assumes the language an omitted run language would be filled with (senpi#5154), so the missing-field check and the
- * generic validation judge the call that will run. An explicit language is never changed here.
+ * generic validation judge the call that will run. An explicit language is never changed here. After a name that is no
+ * language only the code itself may answer: the session or the enabled languages could contradict what the call says.
  */
 function assumeInferableLanguage(
 	value: unknown,
 	languages: readonly EvalLanguage[],
 	startedLanguages: readonly EvalLanguage[],
+	onlyFromCode: boolean,
 ): boolean {
 	if (!isRunCall(value) || !isMissing("language", value.language)) return false;
 	const inference = inferEvalLanguage(value.code, languages, startedLanguages);
-	if (inference === undefined) return false;
+	if (inference === undefined || (onlyFromCode && inference.basis !== "code-markers")) return false;
 	value.language = inference.language;
 	return true;
 }
